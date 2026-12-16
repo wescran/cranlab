@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
@@ -63,10 +64,7 @@ func checkReadInterface(iface reflect.Type) []boundaryLeak {
 		root = "interface"
 	}
 	var leaks []boundaryLeak
-	for i := range iface.NumMethod() {
-		m := iface.Method(i)
-		leaks = append(leaks, checkFuncResults(root+"."+m.Name, m.Type)...)
-	}
+	walkType(iface, root, make(map[reflect.Type]bool), &leaks)
 	return leaks
 }
 
@@ -102,23 +100,53 @@ func walkType(t reflect.Type, path string, visiting map[reflect.Type]bool, leaks
 			walkType(f.Type, path+"."+f.Name, visiting, leaks)
 		}
 	case reflect.Func:
-		for i := range t.NumIn() {
-			walkType(t.In(i), fmt.Sprintf("%s.arg[%d]", path, i), visiting, leaks)
-		}
-		for i := range t.NumOut() {
-			walkType(t.Out(i), fmt.Sprintf("%s.result[%d]", path, i), visiting, leaks)
-		}
+		walkFuncSignature(t, path, false, visiting, leaks)
 	case reflect.Interface:
 		for i := range t.NumMethod() {
 			m := t.Method(i)
-			mPath := path + "." + m.Name
-			for j := range m.Type.NumIn() {
-				walkType(m.Type.In(j), fmt.Sprintf("%s.arg[%d]", mPath, j), visiting, leaks)
-			}
-			for j := range m.Type.NumOut() {
-				walkType(m.Type.Out(j), fmt.Sprintf("%s.result[%d]", mPath, j), visiting, leaks)
-			}
+			walkFuncSignature(m.Type, path+"."+m.Name, false, visiting, leaks)
 		}
+	}
+
+	walkConcreteMethods(t, path, visiting, leaks)
+}
+
+func walkFuncSignature(fn reflect.Type, path string, skipReceiver bool, visiting map[reflect.Type]bool, leaks *[]boundaryLeak) {
+	start := 0
+	if skipReceiver {
+		start = 1
+	}
+	for i := start; i < fn.NumIn(); i++ {
+		walkType(fn.In(i), fmt.Sprintf("%s.arg[%d]", path, i-start), visiting, leaks)
+	}
+	for i := range fn.NumOut() {
+		walkType(fn.Out(i), fmt.Sprintf("%s.result[%d]", path, i), visiting, leaks)
+	}
+}
+
+func walkConcreteMethods(t reflect.Type, path string, visiting map[reflect.Type]bool, leaks *[]boundaryLeak) {
+	if t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface {
+		return
+	}
+	var walked map[string]bool
+	if n := t.NumMethod(); n > 0 {
+		walked = make(map[string]bool, n)
+		for i := range n {
+			m := t.Method(i)
+			if !m.IsExported() {
+				continue
+			}
+			walked[m.Name] = true
+			walkFuncSignature(m.Type, path+"."+m.Name, true, visiting, leaks)
+		}
+	}
+	ptr := reflect.PointerTo(t)
+	for i := range ptr.NumMethod() {
+		m := ptr.Method(i)
+		if !m.IsExported() || walked[m.Name] {
+			continue
+		}
+		walkFuncSignature(m.Type, path+"."+m.Name, true, visiting, leaks)
 	}
 }
 
@@ -149,7 +177,22 @@ type (
 	boundarySharedLeak struct {
 		Raw *pds.Embed
 	}
+	readHandle[T any] struct {
+		key string
+	}
+	boundaryMethodProjection struct {
+		ID string
+	}
 )
+
+func (h readHandle[T]) Read() T {
+	var zero T
+	return zero
+}
+
+func (p boundaryMethodProjection) Self() *boundaryMethodProjection { return &p }
+func (p *boundaryMethodProjection) Load(*sql.Rows) error           { return nil }
+func (p *boundaryMethodProjection) Raw() *pds.Post                 { return nil }
 
 func TestReadBoundaryChecker(t *testing.T) {
 	t.Run("nested PDS leak", func(t *testing.T) {
@@ -289,6 +332,80 @@ func TestReadBoundaryChecker(t *testing.T) {
 		}
 	})
 
+	t.Run("concrete type exported methods", func(t *testing.T) {
+		type noteWithMethods struct {
+			Cursor        readHandle[*sql.Rows]
+			Projection    boundaryMethodProjection
+			PtrProjection *boundaryMethodProjection
+		}
+		type methodLeakyStore interface {
+			Notes() ([]noteWithMethods, error)
+		}
+
+		got := checkReadInterface(reflect.TypeOf((*methodLeakyStore)(nil)).Elem())
+		want := []boundaryLeak{
+			{
+				Path:    "methodLeakyStore.Notes.result[0][].Cursor.Read.result[0]",
+				Type:    "sql.Rows",
+				Package: "database/sql",
+			},
+			{
+				Path:    "methodLeakyStore.Notes.result[0][].Projection.Load.arg[0]",
+				Type:    "sql.Rows",
+				Package: "database/sql",
+			},
+			{
+				Path:    "methodLeakyStore.Notes.result[0][].Projection.Raw.result[0]",
+				Type:    "pds.Post",
+				Package: "github.com/wescran/cranlab/internal/pds",
+			},
+			{
+				Path:    "methodLeakyStore.Notes.result[0][].PtrProjection.Load.arg[0]",
+				Type:    "sql.Rows",
+				Package: "database/sql",
+			},
+			{
+				Path:    "methodLeakyStore.Notes.result[0][].PtrProjection.Raw.result[0]",
+				Type:    "pds.Post",
+				Package: "github.com/wescran/cranlab/internal/pds",
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("leaks =\n%v\nwant =\n%v", got, want)
+		}
+
+		type cleanHandleStore interface {
+			Cursor() (readHandle[string], error)
+		}
+		if leaks := checkReadInterface(reflect.TypeOf((*cleanHandleStore)(nil)).Elem()); len(leaks) > 0 {
+			t.Fatalf("clean generic handle reported unexpected leaks: %v", leaks)
+		}
+	})
+
+	t.Run("read interface method parameters are checked", func(t *testing.T) {
+		type leakyParamStore interface {
+			FindNote(context.Context, sql.NullString) (Note, bool, error)
+			Project(*pds.Embed) (*NoteEmbed, error)
+		}
+
+		got := checkReadInterface(reflect.TypeOf((*leakyParamStore)(nil)).Elem())
+		want := []boundaryLeak{
+			{
+				Path:    "leakyParamStore.FindNote.arg[1]",
+				Type:    "sql.NullString",
+				Package: "database/sql",
+			},
+			{
+				Path:    "leakyParamStore.Project.arg[0]",
+				Type:    "pds.Embed",
+				Package: "github.com/wescran/cranlab/internal/pds",
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("leaks =\n%v\nwant =\n%v", got, want)
+		}
+	})
+
 	t.Run("recursive types terminate and preserve distinct paths", func(t *testing.T) {
 		type cleanNode struct {
 			Label    string
@@ -345,7 +462,7 @@ func TestReadBoundaryChecker(t *testing.T) {
 		}
 	})
 
-	t.Run("legitimate PDS adapter inputs are allowed", func(t *testing.T) {
+	t.Run("adapter function inputs are allowed while results are guarded", func(t *testing.T) {
 		adapters := []struct {
 			name string
 			fn   any
@@ -356,26 +473,37 @@ func TestReadBoundaryChecker(t *testing.T) {
 			{"ProjectEmbed", ProjectEmbed},
 		}
 		for _, tc := range adapters {
-			ft := reflect.TypeOf(tc.fn)
-			var inputLeaks []boundaryLeak
-			visiting := make(map[reflect.Type]bool)
-			for i := range ft.NumIn() {
-				walkType(ft.In(i), fmt.Sprintf("%s.arg[%d]", tc.name, i), visiting, &inputLeaks)
-			}
-			if len(inputLeaks) == 0 {
-				t.Errorf("%s expected to have a PDS input parameter for this test to be meaningful", tc.name)
-			}
-			if leaks := checkFuncResults(tc.name, ft); len(leaks) > 0 {
+			if leaks := checkFuncResults(tc.name, reflect.TypeOf(tc.fn)); len(leaks) > 0 {
 				t.Errorf("%s reported unexpected leaks: %v", tc.name, leaks)
 			}
 		}
 
-		// Top-level read interface inputs are also allowed while outputs stay guarded.
-		type adapterIface interface {
-			Project(*pds.Embed) (*NoteEmbed, error)
+		// Synthetic adapter proves checkFuncResults ignores forbidden PDS/SQL inputs
+		// when return values stay clean, without coupling CI to production adapter inputs.
+		syntheticAdapter := func(*pds.Embed, sql.NullString) (*NoteEmbed, error) { return nil, nil }
+		st := reflect.TypeOf(syntheticAdapter)
+		var inputLeaks []boundaryLeak
+		visiting := make(map[reflect.Type]bool)
+		for i := range st.NumIn() {
+			walkType(st.In(i), fmt.Sprintf("syntheticAdapter.arg[%d]", i), visiting, &inputLeaks)
 		}
-		if leaks := checkReadInterface(reflect.TypeOf((*adapterIface)(nil)).Elem()); len(leaks) > 0 {
-			t.Errorf("adapterIface reported unexpected leaks: %v", leaks)
+		wantInputLeaks := []boundaryLeak{
+			{
+				Path:    "syntheticAdapter.arg[0]",
+				Type:    "pds.Embed",
+				Package: "github.com/wescran/cranlab/internal/pds",
+			},
+			{
+				Path:    "syntheticAdapter.arg[1]",
+				Type:    "sql.NullString",
+				Package: "database/sql",
+			},
+		}
+		if !reflect.DeepEqual(inputLeaks, wantInputLeaks) {
+			t.Fatalf("syntheticAdapter input leaks = %+v, want %+v", inputLeaks, wantInputLeaks)
+		}
+		if leaks := checkFuncResults("syntheticAdapter", st); len(leaks) > 0 {
+			t.Errorf("syntheticAdapter reported unexpected leaks: %v", leaks)
 		}
 
 		// Control: an adapter that leaks a PDS type in its return value must fail.
